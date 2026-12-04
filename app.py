@@ -101,3 +101,4 @@ st.caption(
     "page images for OCR) are sent to Google's Gemini API. Avoid uploading "
     "confidential documents unless permitted."
 )
+
