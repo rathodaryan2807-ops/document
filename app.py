@@ -22,7 +22,12 @@ except ImportError:
 st.set_page_config(page_title="DocMind AI", page_icon="📚", layout="wide")
 
 GROQ_BASE_URL = "https://api.groq.com/openai/v1"
-MODEL_NAME = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
+# llama-3.3-70b-versatile was retired for free/developer-tier accounts.
+# GPT-OSS 20B is Groq's recommended smaller replacement.
+try:
+    MODEL_NAME = st.secrets.get("GROQ_MODEL", os.getenv("GROQ_MODEL", "openai/gpt-oss-20b"))
+except Exception:
+    MODEL_NAME = os.getenv("GROQ_MODEL", "openai/gpt-oss-20b")
 
 st.markdown("""
 <style>
