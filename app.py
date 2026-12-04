@@ -1,5 +1,4 @@
 import io
-import base64
 import os
 import re
 from datetime import datetime
@@ -11,14 +10,19 @@ from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
 
 try:
-    import fitz  # PyMuPDF: render scanned PDF pages for OCR
+    from openai import OpenAI
+except ImportError:
+    OpenAI = None
+
+try:
+    import fitz  # PyMuPDF: render scanned PDF pages for Portal-based OCR
 except ImportError:
     fitz = None
 
 st.set_page_config(page_title="DocMind AI", page_icon="📚", layout="wide")
 
-MODEL_NAME = os.getenv("AI_GATEWAY_MODEL", "openai/gpt-4.1-mini")
-GATEWAY_BASE_URL = "https://ai-gateway.vercel.sh/v1"
+PORTAL_BASE_URL = os.getenv("PORTAL_BASE_URL", "https://api.deploy.com/api/v1")
+MODEL_NAME = os.getenv("PORTAL_MODEL", "deepseek-ai/deepseek-v4.1-flash")
 
 st.markdown("""
 <style>
@@ -34,18 +38,21 @@ st.markdown('<div class="sub-header">Your AI-powered document research assistant
 
 with st.sidebar:
     st.header("⚙️ Settings")
+    try:
+        saved_portal_key = st.secrets.get("PORTAL_API_KEY", os.getenv("PORTAL_API_KEY", ""))
+    except Exception:
+        saved_portal_key = os.getenv("PORTAL_API_KEY", "")
     api_key = st.text_input(
-        "Vercel AI Gateway API key",
+        "Deploy Portal Secret API Key",
         type="password",
-        value=st.secrets.get("AI_GATEWAY_API_KEY", os.getenv("AI_GATEWAY_API_KEY", os.getenv("VERCEL_OIDC_TOKEN", ""))),
-        help="Create an AI Gateway key in your Vercel dashboard. Keep it private.",
+        value=saved_portal_key,
+        help="Paste your Deploy Portal Secret Key. Store it in Streamlit Secrets for deployment.",
     )
-    st.caption(f"AI Gateway model: `{MODEL_NAME}`")
-    st.caption("Endpoint: Vercel AI Gateway")
-    st.caption("AI-generated answers, summaries, quizzes and comparisons are instructed to use English only.")
+    st.caption(f"Deploy model: `{MODEL_NAME}`")
+    st.caption(f"API endpoint: `{PORTAL_BASE_URL}`")
     st.divider()
     st.markdown("**Features**")
-    st.markdown("• Multiple PDF upload\n• Document comparison\n• Chat history\n• Smart summaries\n• MCQ quiz generator\n• Page citations\n• PDF/Word export\n• Scanned PDF OCR")
+    st.markdown("• Multiple PDF upload\n• Document comparison\n• Chat history\n• Smart summaries\n• MCQ quiz generator\n• Page citations\n• PDF/Word export\n• Scanned PDF OCR (vision-capable model required)")
     if st.button("🗑️ Clear chat history", use_container_width=True):
         st.session_state.chat_history = []
         st.rerun()
@@ -57,48 +64,39 @@ if "doc_chunks" not in st.session_state:
 if "doc_names" not in st.session_state:
     st.session_state.doc_names = []
 
-def ai_client():
+def portal_client():
     if not api_key:
         return None
-    try:
-        from openai import OpenAI
-    except ImportError as exc:
-        raise RuntimeError("OpenAI package is missing. Install requirements.txt.") from exc
-    return OpenAI(api_key=api_key, base_url=GATEWAY_BASE_URL)
+    if OpenAI is None:
+        raise RuntimeError("OpenAI SDK is missing. Install the updated requirements.txt.")
+    return OpenAI(base_url=PORTAL_BASE_URL, api_key=api_key, timeout=180.0)
 
 
-def ask_ai(prompt: str, images=None) -> str:
-    client = ai_client()
+def ask_portal(prompt: str, images=None) -> str:
+    client = portal_client()
     if client is None:
-        raise RuntimeError("Add your Vercel AI Gateway API key in the sidebar or Streamlit secrets.")
+        raise RuntimeError("Add your Deploy Portal Secret API Key in the sidebar or Streamlit secrets.")
 
-    content = [{"type": "text", "text": prompt}]
-    for image in images or []:
-        image_buffer = io.BytesIO()
-        image.save(image_buffer, format="PNG")
-        encoded = base64.b64encode(image_buffer.getvalue()).decode("utf-8")
-        content.append({
-            "type": "image_url",
-            "image_url": {"url": f"data:image/png;base64,{encoded}"},
-        })
+    user_content = [{"type": "text", "text": prompt}]
+    if images:
+        import base64
+        for image in images:
+            image_buffer = io.BytesIO()
+            image.save(image_buffer, format="PNG")
+            encoded = base64.b64encode(image_buffer.getvalue()).decode("utf-8")
+            user_content.append({
+                "type": "image_url",
+                "image_url": {"url": f"data:image/png;base64,{encoded}"},
+            })
 
     response = client.chat.completions.create(
         model=MODEL_NAME,
-        messages=[
-            {"role": "system", "content": (
-                "You are DocMind AI. Always respond ONLY in English, regardless of the language "
-                "used in the uploaded document or user question. Translate relevant source meaning "
-                "into clear, grammatically correct English. Do not write Hindi, Gujarati, or any "
-                "other language. Preserve technical terms, names, numbers, and citations accurately."
-            )},
-            {"role": "user", "content": content},
-        ],
+        messages=[{"role": "user", "content": user_content if images else prompt}],
     )
     result = response.choices[0].message.content
     if not result:
-        raise RuntimeError("AI Gateway returned an empty response.")
+        raise RuntimeError("Deploy Portal returned an empty response.")
     return result.strip()
-
 
 def extract_pdf_pages(uploaded_file, allow_ocr: bool) -> List[Dict[str, Any]]:
     raw = uploaded_file.getvalue()
@@ -113,11 +111,11 @@ def extract_pdf_pages(uploaded_file, allow_ocr: bool) -> List[Dict[str, Any]]:
     except Exception as exc:
         st.warning(f"Could not read text layer in {filename}: {exc}")
 
-    # If the PDF has no useful text layer, optionally OCR a limited number of pages with a vision-capable AI Gateway model.
+    # If the PDF has no useful text layer, optionally OCR a limited number of pages with Deploy Portal vision.
     extracted_chars = sum(len(p["text"]) for p in pages)
     if allow_ocr and extracted_chars < 80:
         if not api_key:
-            st.warning(f"{filename} appears scanned. Add a Vercel AI Gateway API key to OCR it.")
+            st.warning(f"{filename} appears scanned. Add a Deploy Portal API key to OCR it.")
             return pages
         if fitz is None:
             st.warning("Scanned PDF OCR requires PyMuPDF. Check requirements.txt.")
@@ -125,7 +123,7 @@ def extract_pdf_pages(uploaded_file, allow_ocr: bool) -> List[Dict[str, Any]]:
         try:
             doc = fitz.open(stream=raw, filetype="pdf")
             max_pages = min(len(doc), 30)
-            st.info(f"Using AI Gateway OCR for {filename} ({max_pages} pages max). This may use API quota.")
+            st.info(f"Using Deploy Portal OCR for {filename} ({max_pages} pages max). This may use API quota.")
             progress = st.progress(0, text=f"OCR: {filename}")
             for i in range(max_pages):
                 pix = doc.load_page(i).get_pixmap(matrix=fitz.Matrix(1.4, 1.4), alpha=False)
@@ -133,18 +131,17 @@ def extract_pdf_pages(uploaded_file, allow_ocr: bool) -> List[Dict[str, Any]]:
                 image = Image.open(io.BytesIO(pix.tobytes("png")))
                 prompt = (
                     "Transcribe all readable text in this document page as faithfully as possible. "
-                    "Preserve headings, lists, numbers, and tables in plain text. Transcribe faithfully in English where the page is English; "
-                    "for non-English text, transcribe faithfully without changing its meaning. Do not summarize. "
+                    "Preserve headings, lists, numbers, and tables in plain text. Do not summarize. "
                     "If no readable text exists, return an empty string."
                 )
-                text = ask_ai(prompt, images=[image])
+                text = ask_portal(prompt, images=[image])
                 if text.strip():
                     pages.append({"file": filename, "page": i + 1, "text": text.strip(), "ocr": True})
                 progress.progress((i + 1) / max_pages, text=f"OCR page {i+1}/{max_pages}")
             progress.empty()
             doc.close()
         except Exception as exc:
-            st.warning(f"AI Gateway OCR failed for {filename}: {exc}")
+            st.warning(f"Deploy Portal OCR failed for {filename}: {exc}")
     return pages
 
 def split_pages_into_chunks(pages: List[Dict[str, Any]], chunk_size: int = 1400, overlap: int = 180):
@@ -190,7 +187,6 @@ def format_sources(sources):
 def generate_answer(question, sources):
     context = format_sources(sources)
     prompt = f"""You are DocMind AI, a careful document research assistant.
-IMPORTANT: Write the complete answer ONLY in English. If source excerpts are in another language, explain their meaning in clear English. Never answer in Hindi or Gujarati.
 Answer the user's question using ONLY the source excerpts below. If the excerpts do not contain enough evidence, say so clearly.
 Cite every important claim using [filename, page N]. Do not invent page numbers or facts.
 Be clear and structured.
@@ -201,7 +197,7 @@ SOURCE EXCERPTS:
 USER QUESTION:
 {question}
 """
-    return ask_ai(prompt)
+    return ask_portal(prompt)
 
 def create_report_pdf(title: str, body: str, sources: List[Dict[str, Any]]):
     from reportlab.lib.pagesizes import A4
@@ -255,7 +251,7 @@ uploaded_files = st.file_uploader(
     help="Upload several PDFs to search across them and compare their content.",
 )
 
-ocr_enabled = st.checkbox("Enable AI Gateway OCR for scanned/image-based PDFs (up to 30 pages per scanned file)", value=True)
+ocr_enabled = st.checkbox("Enable Deploy Portal OCR for scanned/image-based PDFs (up to 30 pages per scanned file)", value=True)
 
 if uploaded_files:
     fingerprint = [(f.name, len(f.getvalue())) for f in uploaded_files]
@@ -279,7 +275,7 @@ else:
     st.session_state.loaded_fingerprint = None
 
 if not st.session_state.doc_chunks:
-    st.info("Upload one or more PDFs to begin. For scanned PDFs, keep OCR enabled and provide a Vercel AI Gateway API key.")
+    st.info("Upload one or more PDFs to begin. For scanned PDFs, keep OCR enabled and provide a Deploy Portal API key.")
     st.stop()
 
 tab_chat, tab_summary, tab_quiz, tab_compare, tab_history = st.tabs([
@@ -306,9 +302,9 @@ with tab_chat:
         with st.spinner("Searching documents and generating an answer..."):
             sources = retrieve(question.strip(), st.session_state.doc_chunks, top_k=6)
             try:
-                answer = generate_answer(question.strip(), sources) if api_key else "Vercel AI Gateway key not provided. Here are the most relevant passages instead:\n\n" + format_sources(sources)
+                answer = generate_answer(question.strip(), sources) if api_key else "Deploy Portal key not provided. Here are the most relevant passages instead:\n\n" + format_sources(sources)
             except Exception as exc:
-                answer = "AI Gateway answer generation failed; showing retrieved passages instead.\n\n" + format_sources(sources) + f"\n\n**AI Gateway error:** {exc}"
+                answer = "Deploy Portal answer generation failed; showing retrieved passages instead.\n\n" + format_sources(sources) + f"\n\n**Deploy Portal error:** {exc}"
             st.session_state.chat_history.append({"role": "user", "content": question.strip(), "sources": []})
             st.session_state.chat_history.append({"role": "assistant", "content": answer, "sources": sources})
             st.session_state.last_answer = answer
@@ -341,7 +337,6 @@ with tab_summary:
         sample = chosen if len(chosen) <= 18 else [chosen[i] for i in sorted(set(round(i*(len(chosen)-1)/17) for i in range(18)))]
         context = format_sources(sample)
         prompt = f"""Create a {summary_style.lower()} of the following document excerpts. Organize with headings and bullet points.
-IMPORTANT: Write the complete summary ONLY in English. Translate relevant information from Hindi, Gujarati, or any other source language into clear English. Do not copy non-English sentences verbatim.
 Use only the provided text. Mention important definitions, claims, numbers, and conclusions. If excerpts are incomplete, state that this is a summary of sampled passages.
 Cite key statements as [filename, page N].
 
@@ -350,7 +345,7 @@ EXCERPTS:
 """
         try:
             with st.spinner("Generating summary..."):
-                summary = ask_ai(prompt)
+                summary = ask_portal(prompt)
             st.session_state.summary_result = summary
             st.session_state.summary_sources = sample
         except Exception as exc:
@@ -378,7 +373,6 @@ with tab_quiz:
         chosen = st.session_state.doc_chunks if quiz_doc == "All uploaded PDFs" else [c for c in st.session_state.doc_chunks if c["file"] == quiz_doc]
         sample = chosen if len(chosen) <= 14 else [chosen[i] for i in sorted(set(round(i*(len(chosen)-1)/13) for i in range(14)))]
         prompt = f"""Create exactly {quiz_count} multiple-choice questions at {quiz_difficulty.lower()} difficulty from the source excerpts.
-IMPORTANT: Write all questions, options, answers, and explanations ONLY in English. Translate source information into clear English.
 For each question provide four options A-D, one correct answer, and a one-sentence explanation with citation [filename, page N].
 Do not use information absent from the excerpts. Format each question clearly in Markdown and put the answer after the options.
 
@@ -387,7 +381,7 @@ SOURCE EXCERPTS:
 """
         try:
             with st.spinner("Building your quiz..."):
-                st.session_state.quiz_result = ask_ai(prompt)
+                st.session_state.quiz_result = ask_portal(prompt)
                 st.session_state.quiz_sources = sample
         except Exception as exc:
             st.error(f"Quiz generation failed: {exc}")
@@ -413,7 +407,6 @@ with tab_compare:
             def sample_doc(chunks):
                 return chunks if len(chunks) <= 10 else [chunks[i] for i in sorted(set(round(i*(len(chunks)-1)/9) for i in range(10)))]
             prompt = f"""Compare these two documents fairly and clearly. Cover common themes, differences, contradictions if supported, and practical takeaways. Cite claims as [filename, page N]. Do not assume that a missing detail means it is false.
-IMPORTANT: Write the complete comparison ONLY in English. Translate relevant source information into clear English.
 Focus: {compare_focus or 'main ideas, evidence, conclusions, and differences'}
 
 DOCUMENT A:
@@ -424,7 +417,7 @@ DOCUMENT B:
 """
             try:
                 with st.spinner("Comparing documents..."):
-                    st.session_state.compare_result = ask_ai(prompt)
+                    st.session_state.compare_result = ask_portal(prompt)
                     st.session_state.compare_sources = sample_doc(left_chunks) + sample_doc(right_chunks)
             except Exception as exc:
                 st.error(f"Comparison failed: {exc}")
@@ -464,4 +457,4 @@ with tab_history:
             st.caption(f"History export unavailable: {exc}")
 
 st.divider()
-st.caption("Privacy note: uploaded PDFs are processed by this Streamlit app. When AI Gateway features are used, relevant extracted text (and scanned page images for OCR) are sent to the selected model provider through Vercel AI Gateway. Avoid uploading confidential documents unless permitted.")
+st.caption("Privacy note: uploaded PDFs are processed by this Streamlit app. When Deploy Portal AI features are used, relevant extracted text (and scanned page images for OCR) are sent to Deploy Portal's API. Avoid uploading confidential documents unless permitted.")
