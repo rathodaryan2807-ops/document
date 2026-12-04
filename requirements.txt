@@ -1,5 +1,5 @@
 streamlit>=1.35.0
-openai>=1.30.0
+openai>=1.30.0  # Groq-compatible OpenAI client
 pypdf>=4.2.0
 scikit-learn>=1.4.0
 reportlab>=4.2.0
