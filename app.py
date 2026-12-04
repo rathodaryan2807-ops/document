@@ -42,6 +42,7 @@ with st.sidebar:
     )
     st.caption(f"AI Gateway model: `{MODEL_NAME}`")
     st.caption("Endpoint: Vercel AI Gateway")
+    st.caption("AI-generated answers, summaries, quizzes and comparisons are instructed to use English only.")
     st.divider()
     st.markdown("**Features**")
     st.markdown("• Multiple PDF upload\n• Document comparison\n• Chat history\n• Smart summaries\n• MCQ quiz generator\n• Page citations\n• PDF/Word export\n• Scanned PDF OCR")
@@ -83,7 +84,15 @@ def ask_ai(prompt: str, images=None) -> str:
 
     response = client.chat.completions.create(
         model=MODEL_NAME,
-        messages=[{"role": "user", "content": content}],
+        messages=[
+            {"role": "system", "content": (
+                "You are DocMind AI. Always respond ONLY in English, regardless of the language "
+                "used in the uploaded document or user question. Translate relevant source meaning "
+                "into clear, grammatically correct English. Do not write Hindi, Gujarati, or any "
+                "other language. Preserve technical terms, names, numbers, and citations accurately."
+            )},
+            {"role": "user", "content": content},
+        ],
     )
     result = response.choices[0].message.content
     if not result:
@@ -124,7 +133,8 @@ def extract_pdf_pages(uploaded_file, allow_ocr: bool) -> List[Dict[str, Any]]:
                 image = Image.open(io.BytesIO(pix.tobytes("png")))
                 prompt = (
                     "Transcribe all readable text in this document page as faithfully as possible. "
-                    "Preserve headings, lists, numbers, and tables in plain text. Do not summarize. "
+                    "Preserve headings, lists, numbers, and tables in plain text. Transcribe faithfully in English where the page is English; "
+                    "for non-English text, transcribe faithfully without changing its meaning. Do not summarize. "
                     "If no readable text exists, return an empty string."
                 )
                 text = ask_ai(prompt, images=[image])
@@ -180,6 +190,7 @@ def format_sources(sources):
 def generate_answer(question, sources):
     context = format_sources(sources)
     prompt = f"""You are DocMind AI, a careful document research assistant.
+IMPORTANT: Write the complete answer ONLY in English. If source excerpts are in another language, explain their meaning in clear English. Never answer in Hindi or Gujarati.
 Answer the user's question using ONLY the source excerpts below. If the excerpts do not contain enough evidence, say so clearly.
 Cite every important claim using [filename, page N]. Do not invent page numbers or facts.
 Be clear and structured.
@@ -330,6 +341,7 @@ with tab_summary:
         sample = chosen if len(chosen) <= 18 else [chosen[i] for i in sorted(set(round(i*(len(chosen)-1)/17) for i in range(18)))]
         context = format_sources(sample)
         prompt = f"""Create a {summary_style.lower()} of the following document excerpts. Organize with headings and bullet points.
+IMPORTANT: Write the complete summary ONLY in English. Translate relevant information from Hindi, Gujarati, or any other source language into clear English. Do not copy non-English sentences verbatim.
 Use only the provided text. Mention important definitions, claims, numbers, and conclusions. If excerpts are incomplete, state that this is a summary of sampled passages.
 Cite key statements as [filename, page N].
 
@@ -366,6 +378,7 @@ with tab_quiz:
         chosen = st.session_state.doc_chunks if quiz_doc == "All uploaded PDFs" else [c for c in st.session_state.doc_chunks if c["file"] == quiz_doc]
         sample = chosen if len(chosen) <= 14 else [chosen[i] for i in sorted(set(round(i*(len(chosen)-1)/13) for i in range(14)))]
         prompt = f"""Create exactly {quiz_count} multiple-choice questions at {quiz_difficulty.lower()} difficulty from the source excerpts.
+IMPORTANT: Write all questions, options, answers, and explanations ONLY in English. Translate source information into clear English.
 For each question provide four options A-D, one correct answer, and a one-sentence explanation with citation [filename, page N].
 Do not use information absent from the excerpts. Format each question clearly in Markdown and put the answer after the options.
 
@@ -400,6 +413,7 @@ with tab_compare:
             def sample_doc(chunks):
                 return chunks if len(chunks) <= 10 else [chunks[i] for i in sorted(set(round(i*(len(chunks)-1)/9) for i in range(10)))]
             prompt = f"""Compare these two documents fairly and clearly. Cover common themes, differences, contradictions if supported, and practical takeaways. Cite claims as [filename, page N]. Do not assume that a missing detail means it is false.
+IMPORTANT: Write the complete comparison ONLY in English. Translate relevant source information into clear English.
 Focus: {compare_focus or 'main ideas, evidence, conclusions, and differences'}
 
 DOCUMENT A:
