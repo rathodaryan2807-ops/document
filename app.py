@@ -15,14 +15,14 @@ except ImportError:
     OpenAI = None
 
 try:
-    import fitz  # PyMuPDF: render scanned PDF pages for Portal-based OCR
+    import fitz  # PyMuPDF: render scanned PDF pages for OCR
 except ImportError:
     fitz = None
 
 st.set_page_config(page_title="DocMind AI", page_icon="📚", layout="wide")
 
-PORTAL_BASE_URL = os.getenv("PORTAL_BASE_URL", "https://api.deploy.com/api/v1")
-MODEL_NAME = os.getenv("PORTAL_MODEL", "deepseek-ai/deepseek-v4.1-flash")
+GROQ_BASE_URL = "https://api.groq.com/openai/v1"
+MODEL_NAME = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
 
 st.markdown("""
 <style>
@@ -39,17 +39,17 @@ st.markdown('<div class="sub-header">Your AI-powered document research assistant
 with st.sidebar:
     st.header("⚙️ Settings")
     try:
-        saved_portal_key = st.secrets.get("PORTAL_API_KEY", os.getenv("PORTAL_API_KEY", ""))
+        saved_groq_key = st.secrets.get("GROQ_API_KEY", os.getenv("GROQ_API_KEY", ""))
     except Exception:
-        saved_portal_key = os.getenv("PORTAL_API_KEY", "")
+        saved_groq_key = os.getenv("GROQ_API_KEY", "")
     api_key = st.text_input(
-        "Deploy Portal Secret API Key",
+        "Groq API Key",
         type="password",
-        value=saved_portal_key,
-        help="Paste your Deploy Portal Secret Key. Store it in Streamlit Secrets for deployment.",
+        value=saved_groq_key,
+        help="Paste your Groq API key. Store it in Streamlit Secrets for deployment.",
     )
-    st.caption(f"Deploy model: `{MODEL_NAME}`")
-    st.caption(f"API endpoint: `{PORTAL_BASE_URL}`")
+    st.caption(f"Groq model: `{MODEL_NAME}`")
+    st.caption(f"API endpoint: `{GROQ_BASE_URL}`")
     st.divider()
     st.markdown("**Features**")
     st.markdown("• Multiple PDF upload\n• Document comparison\n• Chat history\n• Smart summaries\n• MCQ quiz generator\n• Page citations\n• PDF/Word export\n• Scanned PDF OCR (vision-capable model required)")
@@ -64,18 +64,18 @@ if "doc_chunks" not in st.session_state:
 if "doc_names" not in st.session_state:
     st.session_state.doc_names = []
 
-def portal_client():
+def groq_client():
     if not api_key:
         return None
     if OpenAI is None:
         raise RuntimeError("OpenAI SDK is missing. Install the updated requirements.txt.")
-    return OpenAI(base_url=PORTAL_BASE_URL, api_key=api_key, timeout=180.0)
+    return OpenAI(base_url=GROQ_BASE_URL, api_key=api_key, timeout=180.0)
 
 
-def ask_portal(prompt: str, images=None) -> str:
-    client = portal_client()
+def ask_groq(prompt: str, images=None) -> str:
+    client = groq_client()
     if client is None:
-        raise RuntimeError("Add your Deploy Portal Secret API Key in the sidebar or Streamlit secrets.")
+        raise RuntimeError("Add your Groq API key in the sidebar or Streamlit secrets.")
 
     user_content = [{"type": "text", "text": prompt}]
     if images:
@@ -95,7 +95,7 @@ def ask_portal(prompt: str, images=None) -> str:
     )
     result = response.choices[0].message.content
     if not result:
-        raise RuntimeError("Deploy Portal returned an empty response.")
+        raise RuntimeError("Groq returned an empty response.")
     return result.strip()
 
 def extract_pdf_pages(uploaded_file, allow_ocr: bool) -> List[Dict[str, Any]]:
@@ -111,11 +111,11 @@ def extract_pdf_pages(uploaded_file, allow_ocr: bool) -> List[Dict[str, Any]]:
     except Exception as exc:
         st.warning(f"Could not read text layer in {filename}: {exc}")
 
-    # If the PDF has no useful text layer, optionally OCR a limited number of pages with Deploy Portal vision.
+    # If the PDF has no useful text layer, optionally OCR a limited number of pages with Groq vision.
     extracted_chars = sum(len(p["text"]) for p in pages)
     if allow_ocr and extracted_chars < 80:
         if not api_key:
-            st.warning(f"{filename} appears scanned. Add a Deploy Portal API key to OCR it.")
+            st.warning(f"{filename} appears scanned. Add a Groq API key to OCR it.")
             return pages
         if fitz is None:
             st.warning("Scanned PDF OCR requires PyMuPDF. Check requirements.txt.")
@@ -123,7 +123,7 @@ def extract_pdf_pages(uploaded_file, allow_ocr: bool) -> List[Dict[str, Any]]:
         try:
             doc = fitz.open(stream=raw, filetype="pdf")
             max_pages = min(len(doc), 30)
-            st.info(f"Using Deploy Portal OCR for {filename} ({max_pages} pages max). This may use API quota.")
+            st.info(f"Using Groq OCR for {filename} ({max_pages} pages max). This may use API quota.")
             progress = st.progress(0, text=f"OCR: {filename}")
             for i in range(max_pages):
                 pix = doc.load_page(i).get_pixmap(matrix=fitz.Matrix(1.4, 1.4), alpha=False)
@@ -134,14 +134,14 @@ def extract_pdf_pages(uploaded_file, allow_ocr: bool) -> List[Dict[str, Any]]:
                     "Preserve headings, lists, numbers, and tables in plain text. Do not summarize. "
                     "If no readable text exists, return an empty string."
                 )
-                text = ask_portal(prompt, images=[image])
+                text = ask_groq(prompt, images=[image])
                 if text.strip():
                     pages.append({"file": filename, "page": i + 1, "text": text.strip(), "ocr": True})
                 progress.progress((i + 1) / max_pages, text=f"OCR page {i+1}/{max_pages}")
             progress.empty()
             doc.close()
         except Exception as exc:
-            st.warning(f"Deploy Portal OCR failed for {filename}: {exc}")
+            st.warning(f"Groq OCR failed for {filename}: {exc}")
     return pages
 
 def split_pages_into_chunks(pages: List[Dict[str, Any]], chunk_size: int = 1400, overlap: int = 180):
@@ -197,7 +197,7 @@ SOURCE EXCERPTS:
 USER QUESTION:
 {question}
 """
-    return ask_portal(prompt)
+    return ask_groq(prompt)
 
 def create_report_pdf(title: str, body: str, sources: List[Dict[str, Any]]):
     from reportlab.lib.pagesizes import A4
@@ -251,7 +251,7 @@ uploaded_files = st.file_uploader(
     help="Upload several PDFs to search across them and compare their content.",
 )
 
-ocr_enabled = st.checkbox("Enable Deploy Portal OCR for scanned/image-based PDFs (up to 30 pages per scanned file)", value=True)
+ocr_enabled = st.checkbox("Enable Groq OCR for scanned/image-based PDFs (requires a vision-capable Groq model)", value=False)
 
 if uploaded_files:
     fingerprint = [(f.name, len(f.getvalue())) for f in uploaded_files]
@@ -275,7 +275,7 @@ else:
     st.session_state.loaded_fingerprint = None
 
 if not st.session_state.doc_chunks:
-    st.info("Upload one or more PDFs to begin. For scanned PDFs, keep OCR enabled and provide a Deploy Portal API key.")
+    st.info("Upload one or more PDFs to begin. For scanned PDFs, keep OCR enabled and provide a Groq API key.")
     st.stop()
 
 tab_chat, tab_summary, tab_quiz, tab_compare, tab_history = st.tabs([
@@ -302,9 +302,9 @@ with tab_chat:
         with st.spinner("Searching documents and generating an answer..."):
             sources = retrieve(question.strip(), st.session_state.doc_chunks, top_k=6)
             try:
-                answer = generate_answer(question.strip(), sources) if api_key else "Deploy Portal key not provided. Here are the most relevant passages instead:\n\n" + format_sources(sources)
+                answer = generate_answer(question.strip(), sources) if api_key else "Groq key not provided. Here are the most relevant passages instead:\n\n" + format_sources(sources)
             except Exception as exc:
-                answer = "Deploy Portal answer generation failed; showing retrieved passages instead.\n\n" + format_sources(sources) + f"\n\n**Deploy Portal error:** {exc}"
+                answer = "Groq answer generation failed; showing retrieved passages instead.\n\n" + format_sources(sources) + f"\n\n**Groq error:** {exc}"
             st.session_state.chat_history.append({"role": "user", "content": question.strip(), "sources": []})
             st.session_state.chat_history.append({"role": "assistant", "content": answer, "sources": sources})
             st.session_state.last_answer = answer
@@ -345,7 +345,7 @@ EXCERPTS:
 """
         try:
             with st.spinner("Generating summary..."):
-                summary = ask_portal(prompt)
+                summary = ask_groq(prompt)
             st.session_state.summary_result = summary
             st.session_state.summary_sources = sample
         except Exception as exc:
@@ -381,7 +381,7 @@ SOURCE EXCERPTS:
 """
         try:
             with st.spinner("Building your quiz..."):
-                st.session_state.quiz_result = ask_portal(prompt)
+                st.session_state.quiz_result = ask_groq(prompt)
                 st.session_state.quiz_sources = sample
         except Exception as exc:
             st.error(f"Quiz generation failed: {exc}")
@@ -417,7 +417,7 @@ DOCUMENT B:
 """
             try:
                 with st.spinner("Comparing documents..."):
-                    st.session_state.compare_result = ask_portal(prompt)
+                    st.session_state.compare_result = ask_groq(prompt)
                     st.session_state.compare_sources = sample_doc(left_chunks) + sample_doc(right_chunks)
             except Exception as exc:
                 st.error(f"Comparison failed: {exc}")
@@ -457,4 +457,4 @@ with tab_history:
             st.caption(f"History export unavailable: {exc}")
 
 st.divider()
-st.caption("Privacy note: uploaded PDFs are processed by this Streamlit app. When Deploy Portal AI features are used, relevant extracted text (and scanned page images for OCR) are sent to Deploy Portal's API. Avoid uploading confidential documents unless permitted.")
+st.caption("Privacy note: uploaded PDFs are processed by this Streamlit app. When Groq AI features are used, relevant extracted text (and scanned page images for OCR) are sent to Groq's API. Avoid uploading confidential documents unless permitted.")
