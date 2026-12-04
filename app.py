@@ -22,8 +22,7 @@ except ImportError:
 st.set_page_config(page_title="DocMind AI", page_icon="📚", layout="wide")
 
 GROQ_BASE_URL = "https://api.groq.com/openai/v1"
-# llama-3.3-70b-versatile was retired for free/developer-tier accounts.
-# GPT-OSS 20B is Groq's recommended smaller replacement.
+# Default Groq chat model; override it with GROQ_MODEL in Streamlit Secrets.
 try:
     MODEL_NAME = st.secrets.get("GROQ_MODEL", os.getenv("GROQ_MODEL", "openai/gpt-oss-20b"))
 except Exception:
@@ -51,10 +50,12 @@ with st.sidebar:
         "Groq API Key",
         type="password",
         value=saved_groq_key,
-        help="Paste your Groq API key. Store it in Streamlit Secrets for deployment.",
+        help="Paste your Groq API key, or store GROQ_API_KEY in Streamlit Secrets. Never share it publicly.",
     )
     st.caption(f"Groq model: `{MODEL_NAME}`")
     st.caption(f"API endpoint: `{GROQ_BASE_URL}`")
+    if not api_key:
+        st.warning("Add GROQ_API_KEY in Streamlit Secrets to use chat, summaries, quizzes, and comparisons.")
     st.divider()
     st.markdown("**Features**")
     st.markdown("• Multiple PDF upload\n• Document comparison\n• Chat history\n• Smart summaries\n• MCQ quiz generator\n• Page citations\n• PDF/Word export\n• Scanned PDF OCR (vision-capable model required)")
@@ -77,7 +78,7 @@ def groq_client():
     return OpenAI(base_url=GROQ_BASE_URL, api_key=api_key, timeout=180.0)
 
 
-def ask_groq(prompt: str, images=None) -> str:
+def ask_groq(prompt: str, images=None, model: str = None) -> str:
     client = groq_client()
     if client is None:
         raise RuntimeError("Add your Groq API key in the sidebar or Streamlit secrets.")
@@ -95,7 +96,7 @@ def ask_groq(prompt: str, images=None) -> str:
             })
 
     response = client.chat.completions.create(
-        model=MODEL_NAME,
+        model=model or MODEL_NAME,
         messages=[{"role": "user", "content": user_content if images else prompt}],
     )
     result = response.choices[0].message.content
@@ -110,7 +111,10 @@ def extract_pdf_pages(uploaded_file, allow_ocr: bool) -> List[Dict[str, Any]]:
     try:
         reader = PdfReader(io.BytesIO(raw))
         for page_num, page in enumerate(reader.pages, start=1):
-            txt = (page.extract_text() or "").strip()
+            try:
+                txt = (page.extract_text(extraction_mode="layout") or "").strip()
+            except TypeError:
+                txt = (page.extract_text() or "").strip()
             if txt:
                 pages.append({"file": filename, "page": page_num, "text": txt, "ocr": False})
     except Exception as exc:
@@ -139,7 +143,15 @@ def extract_pdf_pages(uploaded_file, allow_ocr: bool) -> List[Dict[str, Any]]:
                     "Preserve headings, lists, numbers, and tables in plain text. Do not summarize. "
                     "If no readable text exists, return an empty string."
                 )
-                text = ask_groq(prompt, images=[image])
+                vision_model = os.getenv("GROQ_VISION_MODEL", "")
+                if not vision_model:
+                    try:
+                        vision_model = st.secrets.get("GROQ_VISION_MODEL", "")
+                    except Exception:
+                        vision_model = ""
+                if not vision_model:
+                    raise RuntimeError("Set GROQ_VISION_MODEL to a vision-capable Groq model before using OCR.")
+                text = ask_groq(prompt, images=[image], model=vision_model)
                 if text.strip():
                     pages.append({"file": filename, "page": i + 1, "text": text.strip(), "ocr": True})
                 progress.progress((i + 1) / max_pages, text=f"OCR page {i+1}/{max_pages}")
@@ -149,34 +161,94 @@ def extract_pdf_pages(uploaded_file, allow_ocr: bool) -> List[Dict[str, Any]]:
             st.warning(f"Groq OCR failed for {filename}: {exc}")
     return pages
 
-def split_pages_into_chunks(pages: List[Dict[str, Any]], chunk_size: int = 1400, overlap: int = 180):
+def split_pages_into_chunks(pages: List[Dict[str, Any]], chunk_size: int = 2200, overlap: int = 280):
+    """Split each PDF page independently so every passage keeps an accurate page citation."""
     chunks = []
-    for p in pages:
-        text = re.sub(r"\s+", " ", p["text"]).strip()
+    for page in pages:
+        text = re.sub(r"[ \t]+", " ", page["text"]).strip()
         if not text:
             continue
         start = 0
         while start < len(text):
             end = min(len(text), start + chunk_size)
-            chunks.append({
-                "file": p["file"], "page": p["page"], "text": text[start:end],
-                "ocr": p.get("ocr", False)
-            })
+            part = text[start:end].strip()
+            if part:
+                chunks.append({
+                    "file": page["file"], "page": page["page"], "text": part,
+                    "ocr": page.get("ocr", False)
+                })
             if end >= len(text):
                 break
             start = max(end - overlap, start + 1)
     return chunks
 
-def retrieve(question: str, chunks: List[Dict[str, Any]], top_k: int = 5):
-    if not chunks:
+
+QUERY_EXPANSIONS = {
+    "candidate personal details": (
+        "candidate applicant personal information profile name full name date of birth DOB "
+        "age address contact mobile phone email father's name mother's name category "
+        "nationality education qualification"
+    ),
+    "personal details": (
+        "name full name date of birth DOB age address contact mobile phone email "
+        "father mother qualification education"
+    ),
+    "contact details": "phone mobile number email address correspondence",
+    "qualification": "education degree university college passing year marks percentage",
+}
+
+
+def _expanded_query(question: str) -> str:
+    normalized = re.sub(r"\s+", " ", question.lower()).strip()
+    additions = [expansion for phrase, expansion in QUERY_EXPANSIONS.items() if phrase in normalized]
+    return question + (" " + " ".join(additions) if additions else "")
+
+
+def retrieve(question: str, chunks: List[Dict[str, Any]], top_k: int = 10):
+    """Hybrid retrieval using word TF-IDF, character n-grams, and lexical overlap."""
+    if not chunks or not question.strip():
         return []
     corpus = [c["text"] for c in chunks]
+    query = _expanded_query(question)
     try:
-        vectorizer = TfidfVectorizer(stop_words="english", max_features=30000)
-        matrix = vectorizer.fit_transform(corpus + [question])
-        scores = cosine_similarity(matrix[-1], matrix[:-1]).ravel()
-        ranked = scores.argsort()[::-1][:min(top_k, len(chunks))]
-        return [dict(chunks[i], score=float(scores[i])) for i in ranked if scores[i] > 0]
+        import numpy as np
+
+        word_vectorizer = TfidfVectorizer(
+            lowercase=True, ngram_range=(1, 2), sublinear_tf=True,
+            max_features=50000, token_pattern=r"(?u)\b[\w@.+-]+\b"
+        )
+        word_matrix = word_vectorizer.fit_transform(corpus + [query])
+        word_scores = cosine_similarity(word_matrix[-1], word_matrix[:-1]).ravel()
+
+        char_vectorizer = TfidfVectorizer(
+            analyzer="char_wb", ngram_range=(3, 5), lowercase=True,
+            sublinear_tf=True, max_features=60000
+        )
+        char_matrix = char_vectorizer.fit_transform(corpus + [question])
+        char_scores = cosine_similarity(char_matrix[-1], char_matrix[:-1]).ravel()
+
+        query_terms = {t for t in re.findall(r"[\w@.+-]+", query.lower()) if len(t) > 1}
+        overlap_scores = []
+        for passage in corpus:
+            passage_terms = set(re.findall(r"[\w@.+-]+", passage.lower()))
+            overlap_scores.append(len(query_terms & passage_terms) / max(1, len(query_terms)))
+
+        combined = 0.55 * word_scores + 0.25 * char_scores + 0.20 * np.asarray(overlap_scores)
+        ranked = combined.argsort()[::-1]
+        results, page_counts = [], {}
+        for idx in ranked:
+            score = float(combined[idx])
+            if score <= 0:
+                continue
+            item = dict(chunks[int(idx)], score=score)
+            key = (item["file"], item["page"])
+            if page_counts.get(key, 0) >= 2:
+                continue
+            page_counts[key] = page_counts.get(key, 0) + 1
+            results.append(item)
+            if len(results) >= top_k:
+                break
+        return results
     except ValueError:
         return []
 
@@ -203,6 +275,43 @@ USER QUESTION:
 {question}
 """
     return ask_groq(prompt)
+
+
+def summarize_chunks(chunks: List[Dict[str, Any]], style: str) -> str:
+    """Summarize all selected passages in batches, then combine the intermediate notes."""
+    if not chunks:
+        raise ValueError("No readable text was extracted from the selected PDF(s).")
+    notes = []
+    batch_size = 8
+    for offset in range(0, len(chunks), batch_size):
+        batch = chunks[offset:offset + batch_size]
+        prompt = f"""You are DocMind AI. Create concise {style.lower()} notes from ONLY these PDF passages.
+Preserve terminology, facts, definitions, names, dates, figures, and qualifications.
+Do not add outside knowledge. Cite factual points as [filename, page N].
+If a detail is absent, do not guess.
+
+PASSAGES:
+{format_sources(batch)}
+"""
+        notes.append(ask_groq(prompt))
+    if len(notes) == 1:
+        return notes[0]
+    combine_prompt = f"""Combine these passage-by-passage notes into one coherent {style.lower()}.
+Retain important facts, headings, definitions, numbers, exceptions, and page citations.
+Remove repetition without discarding distinct information. Do not add outside facts.
+
+NOTES:
+{chr(10).join(notes)}
+"""
+    return ask_groq(combine_prompt)
+
+
+def evenly_sample(items, limit: int):
+    if len(items) <= limit:
+        return items
+    indexes = sorted(set(round(i * (len(items) - 1) / (limit - 1)) for i in range(limit)))
+    return [items[i] for i in indexes]
+
 
 def create_report_pdf(title: str, body: str, sources: List[Dict[str, Any]]):
     from reportlab.lib.pagesizes import A4
@@ -256,10 +365,14 @@ uploaded_files = st.file_uploader(
     help="Upload several PDFs to search across them and compare their content.",
 )
 
-ocr_enabled = st.checkbox("Enable Groq OCR for scanned/image-based PDFs (requires a vision-capable Groq model)", value=False)
+ocr_enabled = st.checkbox(
+    "Enable OCR for scanned/image-based PDFs (requires a vision-capable Groq model)",
+    value=False,
+    help="Set GROQ_VISION_MODEL in Streamlit Secrets before enabling OCR. The default text model may not accept images."
+)
 
 if uploaded_files:
-    fingerprint = [(f.name, len(f.getvalue())) for f in uploaded_files]
+    fingerprint = ([(f.name, len(f.getvalue())) for f in uploaded_files], ocr_enabled)
     if st.session_state.get("loaded_fingerprint") != fingerprint:
         with st.spinner("Reading PDFs and preparing searchable passages..."):
             all_pages = []
@@ -280,7 +393,7 @@ else:
     st.session_state.loaded_fingerprint = None
 
 if not st.session_state.doc_chunks:
-    st.info("Upload one or more PDFs to begin. For scanned PDFs, keep OCR enabled and provide a Groq API key.")
+    st.info("Upload one or more PDFs to begin. For scanned PDFs, enable OCR and configure GROQ_VISION_MODEL with a vision-capable Groq model.")
     st.stop()
 
 tab_chat, tab_summary, tab_quiz, tab_compare, tab_history = st.tabs([
@@ -305,11 +418,20 @@ with tab_chat:
         st.caption("Answers are grounded in retrieved passages. Verify important details against the original PDF.")
     if answer_button and question.strip():
         with st.spinner("Searching documents and generating an answer..."):
-            sources = retrieve(question.strip(), st.session_state.doc_chunks, top_k=6)
+            sources = retrieve(question.strip(), st.session_state.doc_chunks, top_k=10)
             try:
-                answer = generate_answer(question.strip(), sources) if api_key else "Groq key not provided. Here are the most relevant passages instead:\n\n" + format_sources(sources)
+                if not sources:
+                    answer = (
+                        "I couldn't find a matching passage in the extracted PDF text. "
+                        "Try a shorter phrase, a person's name, or an exact heading from the document. "
+                        "If this is a scanned PDF, configure OCR with a vision-capable Groq model."
+                    )
+                elif not api_key:
+                    answer = "Groq API key not configured. Closest matching passages:\n\n" + format_sources(sources)
+                else:
+                    answer = generate_answer(question.strip(), sources)
             except Exception as exc:
-                answer = "Groq answer generation failed; showing retrieved passages instead.\n\n" + format_sources(sources) + f"\n\n**Groq error:** {exc}"
+                answer = "Groq answer generation failed; showing the closest retrieved passages instead.\n\n" + format_sources(sources) + f"\n\n**Groq error:** {exc}"
             st.session_state.chat_history.append({"role": "user", "content": question.strip(), "sources": []})
             st.session_state.chat_history.append({"role": "assistant", "content": answer, "sources": sources})
             st.session_state.last_answer = answer
@@ -338,21 +460,14 @@ with tab_summary:
     summary_style = st.selectbox("Summary style", ["Executive summary", "Detailed notes", "Key points for revision"], key="summary_style")
     if st.button("✨ Generate summary", type="primary"):
         chosen = st.session_state.doc_chunks if selected_summary_doc == "All uploaded PDFs" else [c for c in st.session_state.doc_chunks if c["file"] == selected_summary_doc]
-        # Keep prompt manageable; spread chunks across the document so the summary covers more than the first pages.
-        sample = chosen if len(chosen) <= 18 else [chosen[i] for i in sorted(set(round(i*(len(chosen)-1)/17) for i in range(18)))]
-        context = format_sources(sample)
-        prompt = f"""Create a {summary_style.lower()} of the following document excerpts. Organize with headings and bullet points.
-Use only the provided text. Mention important definitions, claims, numbers, and conclusions. If excerpts are incomplete, state that this is a summary of sampled passages.
-Cite key statements as [filename, page N].
-
-EXCERPTS:
-{context}
-"""
         try:
-            with st.spinner("Generating summary..."):
-                summary = ask_groq(prompt)
-            st.session_state.summary_result = summary
-            st.session_state.summary_sources = sample
+            if not chosen:
+                st.error("No readable text was extracted from this selection. If it is scanned, enable OCR with a vision-capable Groq model.")
+            else:
+                with st.spinner(f"Summarizing all {len(chosen)} passages in batches..."):
+                    summary = summarize_chunks(chosen, summary_style)
+                st.session_state.summary_result = summary
+                st.session_state.summary_sources = chosen
         except Exception as exc:
             st.error(f"Summary failed: {exc}")
     if st.session_state.get("summary_result"):
@@ -376,7 +491,7 @@ with tab_quiz:
     quiz_difficulty = st.selectbox("Difficulty", ["Mixed", "Easy", "Medium", "Hard"])
     if st.button("🧠 Generate quiz", type="primary"):
         chosen = st.session_state.doc_chunks if quiz_doc == "All uploaded PDFs" else [c for c in st.session_state.doc_chunks if c["file"] == quiz_doc]
-        sample = chosen if len(chosen) <= 14 else [chosen[i] for i in sorted(set(round(i*(len(chosen)-1)/13) for i in range(14)))]
+        sample = evenly_sample(chosen, 24)
         prompt = f"""Create exactly {quiz_count} multiple-choice questions at {quiz_difficulty.lower()} difficulty from the source excerpts.
 For each question provide four options A-D, one correct answer, and a one-sentence explanation with citation [filename, page N].
 Do not use information absent from the excerpts. Format each question clearly in Markdown and put the answer after the options.
@@ -410,7 +525,7 @@ with tab_compare:
             left_chunks = [c for c in st.session_state.doc_chunks if c["file"] == left_doc]
             right_chunks = [c for c in st.session_state.doc_chunks if c["file"] == right_doc]
             def sample_doc(chunks):
-                return chunks if len(chunks) <= 10 else [chunks[i] for i in sorted(set(round(i*(len(chunks)-1)/9) for i in range(10)))]
+                return evenly_sample(chunks, 16)
             prompt = f"""Compare these two documents fairly and clearly. Cover common themes, differences, contradictions if supported, and practical takeaways. Cite claims as [filename, page N]. Do not assume that a missing detail means it is false.
 Focus: {compare_focus or 'main ideas, evidence, conclusions, and differences'}
 
@@ -462,4 +577,4 @@ with tab_history:
             st.caption(f"History export unavailable: {exc}")
 
 st.divider()
-st.caption("Privacy note: uploaded PDFs are processed by this Streamlit app. When Groq AI features are used, relevant extracted text (and scanned page images for OCR) are sent to Groq's API. Avoid uploading confidential documents unless permitted.")
+st.caption("Privacy note: uploaded PDFs are processed by this Streamlit app. When Groq AI features are used, relevant extracted PDF text is sent to Groq's API. Scanned page images are sent only if OCR is enabled. Avoid uploading confidential documents unless permitted.")
