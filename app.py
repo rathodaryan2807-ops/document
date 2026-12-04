@@ -370,6 +370,128 @@ def retrieve(
         return []
 
 
+
+# ---------------------------------------------------------------------
+# Offline fallbacks (work without Gemini when the API is unavailable)
+# ---------------------------------------------------------------------
+def local_summary(chunks: List[Dict[str, Any]], max_points: int = 12) -> str:
+    """Create an extractive, source-cited summary using local TF-IDF only."""
+    sentences = []
+    for chunk in chunks:
+        for sentence in re.split(r"(?<=[.!?])\s+", chunk.get("text", "")):
+            sentence = re.sub(r"\s+", " ", sentence).strip()
+            if len(sentence.split()) >= 7:
+                sentences.append((sentence, chunk))
+    if not sentences:
+        return "स्थानीय सारांश नहीं बन सका: PDF में पर्याप्त पढ़ने योग्य टेक्स्ट नहीं मिला।"
+
+    texts = [item[0] for item in sentences]
+    try:
+        vectorizer = TfidfVectorizer(stop_words="english", max_features=12000)
+        matrix = vectorizer.fit_transform(texts)
+        scores = matrix.sum(axis=1).A1
+        ranked = sorted(range(len(texts)), key=lambda i: scores[i], reverse=True)
+    except ValueError:
+        ranked = list(range(len(texts)))
+
+    chosen, seen = [], set()
+    for idx in ranked:
+        sentence, chunk = sentences[idx]
+        normalized = sentence.lower()
+        if normalized in seen:
+            continue
+        seen.add(normalized)
+        chosen.append((sentence, chunk))
+        if len(chosen) >= max_points:
+            break
+
+    lines = [
+        "### स्थानीय सारांश (Gemini उपलब्ध नहीं था)",
+        "",
+        "यह सारांश PDF के उपलब्ध टेक्स्ट से TF-IDF के आधार पर चुने गए महत्वपूर्ण वाक्यों का संकलन है; यह AI द्वारा तैयार व्याख्यात्मक सारांश नहीं है।",
+        "",
+    ]
+    for sentence, chunk in chosen:
+        lines.append(
+            f"- {sentence} [{chunk.get('file', 'PDF')}, page {chunk.get('page', '?')}]"
+        )
+    return "\n".join(lines)
+
+
+def local_quiz(chunks: List[Dict[str, Any]], count: int = 10) -> Dict[str, Any]:
+    """Build basic offline fill-in-the-blank MCQs from statements in the PDFs."""
+    stop = {
+        "about", "after", "again", "against", "also", "among", "because",
+        "before", "being", "between", "could", "does", "during", "each",
+        "from", "have", "having", "into", "more", "most", "other", "over",
+        "same", "such", "than", "that", "their", "there", "these", "they",
+        "this", "those", "through", "under", "using", "very", "were",
+        "which", "while", "where", "when", "what", "with", "would", "your",
+        "shall", "should", "will", "must", "been", "then", "them", "only",
+        "some", "many", "much", "does", "used", "based", "page", "chapter",
+    }
+    candidates = []
+    all_terms = []
+    for chunk in chunks:
+        for sentence in re.split(r"(?<=[.!?])\s+", chunk.get("text", "")):
+            words = re.findall(r"\b[A-Za-z][A-Za-z0-9_-]{4,}\b", sentence)
+            useful = [w for w in words if w.lower() not in stop]
+            if len(sentence.split()) >= 7 and useful:
+                candidates.append((sentence.strip(), chunk, useful))
+                all_terms.extend(useful)
+
+    if len(candidates) < 1:
+        raise RuntimeError("PDF में ऑफलाइन Quiz बनाने के लिए पर्याप्त टेक्स्ट नहीं मिला।")
+
+    # Prefer terms that occur more often in the source as distractor candidates.
+    frequencies = {}
+    for term in all_terms:
+        frequencies[term.lower()] = frequencies.get(term.lower(), 0) + 1
+    questions = []
+    used = set()
+    for sentence, chunk, terms in candidates:
+        if len(questions) >= count:
+            break
+        ranked_terms = sorted(
+            terms, key=lambda w: (frequencies.get(w.lower(), 0), len(w)), reverse=True
+        )
+        answer = next((w for w in ranked_terms if w.lower() not in used), None)
+        if not answer:
+            continue
+        used.add(answer.lower())
+        question_text = re.sub(
+            rf"\b{re.escape(answer)}\b", "________", sentence, count=1,
+            flags=re.IGNORECASE
+        )
+        distractors = []
+        for term in sorted(all_terms, key=lambda w: (frequencies.get(w.lower(), 0), len(w)), reverse=True):
+            if term.lower() != answer.lower() and term.lower() not in {
+                d.lower() for d in distractors
+            }:
+                distractors.append(term)
+            if len(distractors) == 3:
+                break
+        if len(distractors) < 3:
+            continue
+        options_list = [answer] + distractors
+        # Stable shuffle so the correct option is not always A.
+        shift = len(questions) % 4
+        options_list = options_list[shift:] + options_list[:shift]
+        keys = ["A", "B", "C", "D"]
+        options = dict(zip(keys, options_list))
+        answer_key = keys[options_list.index(answer)]
+        questions.append({
+            "question": question_text,
+            "options": options,
+            "answer": answer_key,
+            "explanation": f"यह शब्द स्रोत वाक्य में दिया गया है: {sentence}",
+            "citation": f"{chunk.get('file', 'PDF')}, page {chunk.get('page', '?')}",
+        })
+
+    if not questions:
+        raise RuntimeError("ऑफलाइन Quiz के लिए पर्याप्त अलग-अलग शब्द/वाक्य नहीं मिले।")
+    return {"questions": questions}
+
 def format_sources(sources):
     if not sources:
         return "No matching source passages were found."
@@ -863,7 +985,17 @@ EXCERPTS:
             st.session_state.summary_result = summary
             st.session_state.summary_sources = sample
         except Exception as exc:
-            st.error(f"Summary failed: {exc}")
+            # If Gemini is unavailable, still provide a clearly labelled local summary.
+            try:
+                local_result = local_summary(chosen)
+                st.session_state.summary_result = local_result
+                st.session_state.summary_sources = chosen
+                st.warning(
+                    f"Gemini से सारांश नहीं बन पाया ({exc}). नीचे PDF टेक्स्ट से "
+                    "बना स्थानीय सारांश दिया गया है।"
+                )
+            except Exception as local_exc:
+                st.error(f"सारांश नहीं बन सका: {exc}. स्थानीय विकल्प: {local_exc}")
 
     if st.session_state.summary_result:
         st.markdown(st.session_state.summary_result)
@@ -1002,11 +1134,20 @@ SOURCE EXCERPTS:
                     "shown below instead."
                 )
         except Exception as exc:
-            st.error(f"Quiz generation failed: {exc}")
-            st.info(
-                "Your PDFs are still loaded. You can try again in a few minutes; "
-                "temporary Gemini 503/429 errors are retried automatically."
-            )
+            # Offline fallback creates basic cloze-style MCQs from extracted PDF text.
+            try:
+                offline_quiz = local_quiz(chosen, quiz_count)
+                st.session_state.quiz_data = offline_quiz
+                st.session_state.quiz_result = "स्थानीय ऑफलाइन Quiz"
+                st.session_state.quiz_sources = sample
+                st.session_state.quiz_submitted = False
+                st.session_state.quiz_user_answers = {}
+                st.warning(
+                    f"Gemini से Quiz नहीं बन पाया ({exc}). नीचे PDF के टेक्स्ट से "
+                    "बना स्थानीय अभ्यास Quiz दिया गया है। प्रश्नों को मूल PDF से जाँच लें।"
+                )
+            except Exception as local_exc:
+                st.error(f"Quiz नहीं बन सका: {exc}. स्थानीय विकल्प: {local_exc}")
 
     if st.session_state.quiz_data:
         render_interactive_quiz(st.session_state.quiz_data)
